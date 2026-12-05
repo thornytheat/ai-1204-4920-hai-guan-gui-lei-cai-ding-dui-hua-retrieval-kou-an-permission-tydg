@@ -1,0 +1,22 @@
+services:
+  tariff-rag-engine:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tariff-rag-engine
+    ports:
+      - "${TARIFF_RAG_HOST_PORT:-18220}:8000"
+    environment:
+      PYTHONPATH: /app/src
+      TARIFF_RAG_DB: /app/data/tariff_rag.sqlite3
+      TARIFF_RAG_POLICY: /app/configs/tariff_rag_policy.json
+      TARIFF_RAG_HOST: 0.0.0.0
+      TARIFF_RAG_PORT: 8000
+    volumes:
+      - tariff_rag_data:/app/data
+      - tariff_rag_exports:/app/exports
+    restart: unless-stopped
+
+volumes:
+  tariff_rag_data:
+  tariff_rag_exports:

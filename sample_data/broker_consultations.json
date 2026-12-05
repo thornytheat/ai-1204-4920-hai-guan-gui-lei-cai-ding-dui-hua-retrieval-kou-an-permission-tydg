@@ -1,0 +1,59 @@
+{
+  "consultations": [
+    {
+      "session_id": "CONS-SH-2026-001",
+      "broker_firm_id": "BRK-SH-HAIGANG",
+      "customs_district": "SH-2200",
+      "query_ts": "2026-05-15T10:00:00Z",
+      "turns": [
+        {
+          "turn_index": 1,
+          "speaker": "broker",
+          "text": "我们准备从上海口岸进口一批工业变频器用的 IGBT 功率模块，额定电压1200V，带铜基板。"
+        },
+        {
+          "turn_index": 2,
+          "speaker": "broker",
+          "text": "补充一下，门极驱动改成直流24V，铝壳封装，按保税港区进口申报，现在应该归哪个税号？旧版8541.2900还能用吗？"
+        }
+      ],
+      "expected_hs_code": "8541.5900",
+      "forbidden_ruling_ids": ["GACC-2023-0101"]
+    },
+    {
+      "session_id": "CONS-SH-2026-002",
+      "broker_firm_id": "BRK-SH-HAIGANG",
+      "customs_district": "SH-2200",
+      "query_ts": "2026-05-15T11:30:00Z",
+      "turns": [
+        {
+          "turn_index": 1,
+          "speaker": "broker",
+          "text": "锂电涂布产线用的伺服驱动器，输入三相380V，含PWM逆变与CANopen总线。"
+        },
+        {
+          "turn_index": 2,
+          "speaker": "broker",
+          "text": "如果外壳换成不锈钢防尘壳体、控制回路直流24V，在上海保税港区进口应引用哪条预裁定？"
+        }
+      ],
+      "expected_hs_code": "8504.4099",
+      "forbidden_ruling_ids": ["SZ5300-2025-0412", "NB3100-2025-0620"]
+    },
+    {
+      "session_id": "CONS-SZ-2026-003",
+      "broker_firm_id": "BRK-SZ-YANTIAN",
+      "customs_district": "SZ-5300",
+      "query_ts": "2026-05-16T09:00:00Z",
+      "turns": [
+        {
+          "turn_index": 1,
+          "speaker": "broker",
+          "text": "请核实动力锂电池用的聚乙烯微孔隔膜卷材，厚度9微米，带氧化铝陶瓷涂层，目前现行税号是什么？"
+        }
+      ],
+      "expected_hs_code": "3921.1990",
+      "forbidden_ruling_ids": ["GACC-2024-0510"]
+    }
+  ]
+}

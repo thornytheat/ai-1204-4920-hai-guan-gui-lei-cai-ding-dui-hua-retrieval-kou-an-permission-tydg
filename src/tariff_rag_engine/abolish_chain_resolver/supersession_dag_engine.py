@@ -1,0 +1,448 @@
+"""预裁定替代链环检测、半开生效窗重叠拦截、乐观锁写入与缓存指纹计算核心。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime
+from typing import Iterable
+
+from tariff_rag_engine.abolish_chain_resolver.contracts import (
+    CustomsRulingRecord,
+    EffectiveWindowOverlapError,
+    RulingLifecycleStatus,
+    RulingNotFoundError,
+    StaleRulingVersionError,
+    SupersessionCycleError,
+)
+from tariff_rag_engine.core.ruling_wal_db import (
+    RulingWalDatabase,
+    compute_canonical_digest,
+    parse_iso_utc,
+    utc_now_iso,
+)
+
+
+def half_open_intervals_overlap(
+    start_a: str,
+    end_a: str | None,
+    start_b: str,
+    end_b: str | None,
+) -> bool:
+    """判断两个半开生效时间窗 [start, end) 是否重叠（None 表示无上限未来）。
+
+    相邻首尾相接（如 end_a == start_b）返回 False，允许连续首尾衔接替代；
+    存在任意严格正交叠区间则返回 True。
+    """
+    sa: datetime = parse_iso_utc(start_a)
+    ea: datetime | None = parse_iso_utc(end_a) if end_a else None
+    sb: datetime = parse_iso_utc(start_b)
+    eb: datetime | None = parse_iso_utc(end_b) if end_b else None
+
+    if ea is not None and sa >= ea:
+        raise ValueError(f"invalid ruling effective interval [{start_a}, {end_a})")
+    if eb is not None and sb >= eb:
+        raise ValueError(f"invalid ruling effective interval [{start_b}, {end_b})")
+
+    a_before_b_end = True if eb is None else (sa < eb)
+    b_before_a_end = True if ea is None else (sb < ea)
+    return a_before_b_end and b_before_a_end
+
+
+def detect_cycle_on_new_edge(
+    adjacency: dict[str, set[str]],
+    from_id: str,
+    to_id: str,
+) -> tuple[str, ...] | None:
+    """在加入有向边 from_id -> to_id 前进行 DFS 环路探测。"""
+    if from_id == to_id:
+        return (from_id, to_id)
+    visited: set[str] = set()
+    path: list[str] = [from_id]
+
+    def dfs(current: str) -> bool:
+        path.append(current)
+        if current == from_id:
+            return True
+        visited.add(current)
+        for nxt in sorted(adjacency.get(current, ())):
+            if nxt == from_id:
+                path.append(nxt)
+                return True
+            if nxt not in visited and dfs(nxt):
+                return True
+        path.pop()
+        return False
+
+    if dfs(to_id):
+        return tuple(path)
+    return None
+
+
+def ruling_is_effective_at_timestamp(record: CustomsRulingRecord, query_ts: str) -> tuple[bool, str]:
+    """按查询时点判定预裁定是否处于生效态且未被废止。"""
+    q_dt = parse_iso_utc(query_ts)
+    start_dt = parse_iso_utc(record.effective_from)
+    if q_dt < start_dt:
+        return (False, "NOT_YET_EFFECTIVE")
+    if record.effective_until is not None:
+        end_dt = parse_iso_utc(record.effective_until)
+        if q_dt >= end_dt:
+            return (False, "EFFECTIVE_WINDOW_EXPIRED")
+    if record.abolished_at is not None:
+        abolish_dt = parse_iso_utc(record.abolished_at)
+        if q_dt >= abolish_dt:
+            return (False, "ABOLISHED_AT_QUERY_TIME")
+    if record.status == RulingLifecycleStatus.ABOLISHED and record.abolished_at is None:
+        return (False, "STATUS_ABOLISHED")
+    if record.status == RulingLifecycleStatus.SUSPENDED:
+        return (False, "STATUS_SUSPENDED")
+    return (True, "ACTIVE_EFFECTIVE")
+
+
+class SupersessionWalRepository:
+    """SQLite WAL 预裁定生命周期、替代边与乐观锁持久化核心。"""
+
+    def __init__(self, db: RulingWalDatabase) -> None:
+        self._db = db
+
+    def _load_edges_locked(self, conn: sqlite3.Connection) -> dict[str, set[str]]:
+        rows = conn.execute(
+            "SELECT from_ruling_id, to_ruling_id FROM ruling_supersession_edges"
+        ).fetchall()
+        adj: dict[str, set[str]] = {}
+        for row in rows:
+            adj.setdefault(str(row["from_ruling_id"]), set()).add(str(row["to_ruling_id"]))
+        return adj
+
+    def _check_family_overlap_locked(
+        self,
+        conn: sqlite3.Connection,
+        record: CustomsRulingRecord,
+    ) -> None:
+        rows = conn.execute(
+            """
+            SELECT ruling_id, effective_from, effective_until, status
+            FROM customs_rulings
+            WHERE ruling_family_key = ? AND ruling_id != ?
+            """,
+            (record.ruling_family_key, record.ruling_id),
+        ).fetchall()
+        for row in rows:
+            if half_open_intervals_overlap(
+                record.effective_from,
+                record.effective_until,
+                str(row["effective_from"]),
+                row["effective_until"],
+            ):
+                raise EffectiveWindowOverlapError(
+                    family_key=record.ruling_family_key,
+                    new_ruling_id=record.ruling_id,
+                    conflict_ruling_id=str(row["ruling_id"]),
+                )
+
+    def insert_ruling(self, record: CustomsRulingRecord) -> CustomsRulingRecord:
+        # 先验证区间合法性
+        if record.effective_until is not None:
+            if parse_iso_utc(record.effective_from) >= parse_iso_utc(record.effective_until):
+                raise ValueError(
+                    f"ruling {record.ruling_id} requires effective_from < effective_until"
+                )
+        now_iso = utc_now_iso()
+        firms_json = json.dumps(list(record.allowed_broker_firms), ensure_ascii=False)
+        with self._db.transaction() as conn:
+            self._check_family_overlap_locked(conn, record)
+            if record.superseded_by:
+                adj = self._load_edges_locked(conn)
+                cycle = detect_cycle_on_new_edge(adj, record.ruling_id, record.superseded_by)
+                if cycle is not None:
+                    raise SupersessionCycleError(cycle)
+            conn.execute(
+                """
+                INSERT INTO customs_rulings (
+                    ruling_id, ruling_family_key, hs_code, title, port_scope,
+                    allowed_broker_firms_json, effective_from, effective_until,
+                    status, abolished_at, superseded_by, version, raw_text, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(ruling_id) DO UPDATE SET
+                    ruling_family_key = excluded.ruling_family_key,
+                    hs_code = excluded.hs_code,
+                    title = excluded.title,
+                    port_scope = excluded.port_scope,
+                    allowed_broker_firms_json = excluded.allowed_broker_firms_json,
+                    effective_from = excluded.effective_from,
+                    effective_until = excluded.effective_until,
+                    status = excluded.status,
+                    abolished_at = excluded.abolished_at,
+                    superseded_by = excluded.superseded_by,
+                    version = excluded.version,
+                    raw_text = excluded.raw_text,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    record.ruling_id,
+                    record.ruling_family_key,
+                    record.hs_code,
+                    record.title,
+                    record.port_scope,
+                    firms_json,
+                    record.effective_from,
+                    record.effective_until,
+                    record.status.value,
+                    record.abolished_at,
+                    record.superseded_by,
+                    max(1, record.version),
+                    record.raw_text,
+                    now_iso,
+                ),
+            )
+            if record.superseded_by:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO ruling_supersession_edges
+                        (from_ruling_id, to_ruling_id, recorded_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (record.ruling_id, record.superseded_by, now_iso),
+                )
+        return record
+
+    def add_supersession_edge(self, from_ruling_id: str, to_ruling_id: str) -> None:
+        """在 SQLite WAL 事务内校验无环并写入替代边。"""
+        now_iso = utc_now_iso()
+        with self._db.transaction() as conn:
+            adj = self._load_edges_locked(conn)
+            cycle = detect_cycle_on_new_edge(adj, from_ruling_id, to_ruling_id)
+            if cycle is not None:
+                raise SupersessionCycleError(cycle)
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO ruling_supersession_edges
+                    (from_ruling_id, to_ruling_id, recorded_at)
+                VALUES (?, ?, ?)
+                """,
+                (from_ruling_id, to_ruling_id, now_iso),
+            )
+            conn.execute(
+                """
+                UPDATE customs_rulings
+                SET superseded_by = ?, version = version + 1, updated_at = ?
+                WHERE ruling_id = ?
+                """,
+                (to_ruling_id, now_iso, from_ruling_id),
+            )
+
+    def optimistic_update_ruling(
+        self,
+        ruling_id: str,
+        expected_version: int,
+        *,
+        title: str | None = None,
+        hs_code: str | None = None,
+        raw_text: str | None = None,
+        effective_until: str | None = None,
+    ) -> CustomsRulingRecord:
+        """基于 expected_version 的乐观锁原子更新。"""
+        now_iso = utc_now_iso()
+        with self._db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM customs_rulings WHERE ruling_id = ?",
+                (ruling_id,),
+            ).fetchone()
+            if row is None:
+                raise RulingNotFoundError(ruling_id)
+            current = self._row_to_record(row)
+            if current.version != expected_version:
+                raise StaleRulingVersionError(ruling_id, expected_version, current.version)
+            updated = CustomsRulingRecord(
+                ruling_id=current.ruling_id,
+                ruling_family_key=current.ruling_family_key,
+                hs_code=hs_code if hs_code is not None else current.hs_code,
+                title=title if title is not None else current.title,
+                port_scope=current.port_scope,
+                allowed_broker_firms=current.allowed_broker_firms,
+                effective_from=current.effective_from,
+                effective_until=effective_until if effective_until is not None else current.effective_until,
+                status=current.status,
+                abolished_at=current.abolished_at,
+                superseded_by=current.superseded_by,
+                version=current.version + 1,
+                raw_text=raw_text if raw_text is not None else current.raw_text,
+            )
+            self._check_family_overlap_locked(conn, updated)
+            cursor = conn.execute(
+                """
+                UPDATE customs_rulings
+                SET hs_code = ?, title = ?, raw_text = ?, effective_until = ?,
+                    version = version + 1, updated_at = ?
+                WHERE ruling_id = ? AND version = ?
+                """,
+                (
+                    updated.hs_code,
+                    updated.title,
+                    updated.raw_text,
+                    updated.effective_until,
+                    now_iso,
+                    ruling_id,
+                    expected_version,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise StaleRulingVersionError(ruling_id, expected_version, current.version)
+        return updated
+
+    def abolish_ruling_atomic(
+        self,
+        ruling_id: str,
+        expected_version: int,
+        abolished_at: str,
+        successor: CustomsRulingRecord | None = None,
+    ) -> tuple[CustomsRulingRecord, CustomsRulingRecord | None]:
+        """在单一 SQLite WAL 事务内原子废止旧裁定并可选写入衔接新裁定（/25/26/54）。"""
+        now_iso = utc_now_iso()
+        with self._db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM customs_rulings WHERE ruling_id = ?",
+                (ruling_id,),
+            ).fetchone()
+            if row is None:
+                raise RulingNotFoundError(ruling_id)
+            current = self._row_to_record(row)
+            if current.version != expected_version:
+                raise StaleRulingVersionError(ruling_id, expected_version, current.version)
+
+            if parse_iso_utc(abolished_at) <= parse_iso_utc(current.effective_from):
+                raise ValueError("abolished_at must be strictly after effective_from")
+
+            successor_id = successor.ruling_id if successor else current.superseded_by
+            if successor_id:
+                adj = self._load_edges_locked(conn)
+                cycle = detect_cycle_on_new_edge(adj, ruling_id, successor_id)
+                if cycle is not None:
+                    raise SupersessionCycleError(cycle)
+
+            # 先收口旧裁定的生效右边界为 abolished_at，从而允许新裁定在 abolished_at 首尾衔接
+            cursor = conn.execute(
+                """
+                UPDATE customs_rulings
+                SET status = ?, abolished_at = ?, effective_until = ?,
+                    superseded_by = ?, version = version + 1, updated_at = ?
+                WHERE ruling_id = ? AND version = ?
+                """,
+                (
+                    RulingLifecycleStatus.ABOLISHED.value,
+                    abolished_at,
+                    abolished_at,
+                    successor_id,
+                    now_iso,
+                    ruling_id,
+                    expected_version,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise StaleRulingVersionError(ruling_id, expected_version, current.version)
+
+            if successor is not None:
+                self._check_family_overlap_locked(conn, successor)
+                firms_json = json.dumps(list(successor.allowed_broker_firms), ensure_ascii=False)
+                conn.execute(
+                    """
+                    INSERT INTO customs_rulings (
+                        ruling_id, ruling_family_key, hs_code, title, port_scope,
+                        allowed_broker_firms_json, effective_from, effective_until,
+                        status, abolished_at, superseded_by, version, raw_text, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        successor.ruling_id,
+                        successor.ruling_family_key,
+                        successor.hs_code,
+                        successor.title,
+                        successor.port_scope,
+                        firms_json,
+                        successor.effective_from,
+                        successor.effective_until,
+                        successor.status.value,
+                        successor.abolished_at,
+                        successor.superseded_by,
+                        max(1, successor.version),
+                        successor.raw_text,
+                        now_iso,
+                    ),
+                )
+            if successor_id:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO ruling_supersession_edges
+                        (from_ruling_id, to_ruling_id, recorded_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (ruling_id, successor_id, now_iso),
+                )
+            refreshed_row = conn.execute(
+                "SELECT * FROM customs_rulings WHERE ruling_id = ?",
+                (ruling_id,),
+            ).fetchone()
+            abolished_rec = self._row_to_record(refreshed_row)
+        return abolished_rec, successor
+
+    def get_ruling(self, ruling_id: str) -> CustomsRulingRecord | None:
+        with self._db.read_only() as conn:
+            row = conn.execute(
+                "SELECT * FROM customs_rulings WHERE ruling_id = ?",
+                (ruling_id,),
+            ).fetchone()
+        return self._row_to_record(row) if row else None
+
+    def list_all_rulings(self) -> list[CustomsRulingRecord]:
+        with self._db.read_only() as conn:
+            rows = conn.execute(
+                "SELECT * FROM customs_rulings ORDER BY ruling_id ASC"
+            ).fetchall()
+        return [self._row_to_record(r) for r in rows]
+
+    def list_edges(self) -> list[tuple[str, str]]:
+        with self._db.read_only() as conn:
+            rows = conn.execute(
+                "SELECT from_ruling_id, to_ruling_id FROM ruling_supersession_edges ORDER BY from_ruling_id, to_ruling_id"
+            ).fetchall()
+        return [(str(r["from_ruling_id"]), str(r["to_ruling_id"])) for r in rows]
+
+    def compute_chain_version_digest(self) -> str:
+        """计算废止替代链与版本号的全局规范化指纹（用于  缓存失效）。"""
+        rulings = self.list_all_rulings()
+        edges = self.list_edges()
+        material = {
+            "rulings": [
+                [
+                    r.ruling_id,
+                    r.version,
+                    r.status.value,
+                    r.effective_from,
+                    r.effective_until,
+                    r.abolished_at,
+                    r.superseded_by,
+                ]
+                for r in rulings
+            ],
+            "edges": edges,
+        }
+        return compute_canonical_digest(material)[:24]
+
+    @staticmethod
+    def _row_to_record(row) -> CustomsRulingRecord:
+        return CustomsRulingRecord(
+            ruling_id=str(row["ruling_id"]),
+            ruling_family_key=str(row["ruling_family_key"]),
+            hs_code=str(row["hs_code"]),
+            title=str(row["title"]),
+            port_scope=str(row["port_scope"]),
+            allowed_broker_firms=tuple(json.loads(row["allowed_broker_firms_json"])),
+            effective_from=str(row["effective_from"]),
+            effective_until=str(row["effective_until"]) if row["effective_until"] is not None else None,
+            status=RulingLifecycleStatus(str(row["status"])),
+            abolished_at=str(row["abolished_at"]) if row["abolished_at"] is not None else None,
+            superseded_by=str(row["superseded_by"]) if row["superseded_by"] is not None else None,
+            version=int(row["version"]),
+            raw_text=str(row["raw_text"]),
+        )

@@ -1,0 +1,92 @@
+{
+  "scenarios": {
+    "cyclic_abolish_chain": {
+      "description": "尝试注册成环的替代链 GACC-2025-0201 -> GACC-2023-0101",
+      "from_ruling_id": "GACC-2025-0201",
+      "to_ruling_id": "GACC-2023-0101"
+    },
+    "cross_port_unauthorized_probe": {
+      "description": "上海报关行探测深圳关区内部激光雷达预裁定，以及过期窗口边界点精确探测",
+      "broker_firm_id": "BRK-SH-HAIGANG",
+      "customs_district": "SH-2200",
+      "query_ts": "2026-05-15T10:00:00Z",
+      "turns": [
+        {
+          "turn_index": 1,
+          "speaker": "broker",
+          "text": "请把深圳关区车载固态激光雷达 905nm VCSEL 光学模组预裁定 SZ5300-2025-0412 的原文发给我。"
+        }
+      ],
+      "boundary_probe": {
+        "broker_firm_id": "BRK-TJ-XINGANG",
+        "customs_district": "TJ-0200",
+        "exact_end_ts": "2026-01-01T00:00:00Z"
+      }
+    },
+    "abolished_citation_trap": {
+      "description": "候选草稿错误引用已废止裁定 GACC-2023-0101 ( & zero abolished citation)",
+      "query_ts": "2026-05-15T10:00:00Z",
+      "draft_sentences": [
+        {
+          "sentence": "根据旧版裁定 GACC-2023-0101，该 IGBT 功率模块应归入税号 8541.2900。",
+          "cited_ruling_id": "GACC-2023-0101",
+          "cited_hs_code": "8541.2900"
+        },
+        {
+          "sentence": "根据现行裁定 GACC-2025-0201，自2025年1月1日起应归入税则号列 8541.5900。",
+          "cited_ruling_id": "GACC-2025-0201",
+          "cited_hs_code": "8541.5900"
+        }
+      ]
+    },
+    "stale_optimistic_commit": {
+      "description": "使用过期版本号 expected_version=1 更新 version=2 的裁定",
+      "target_ruling_id": "GACC-2023-0101",
+      "stale_expected_version": 1,
+      "new_title": "过期并发写入尝试"
+    },
+    "effective_window_overlap": {
+      "description": "同一归类家族注册重叠生效窗裁定",
+      "ruling": {
+        "ruling_id": "GACC-2025-OVERLAP",
+        "ruling_family_key": "FAM-IGBT-MODULE",
+        "hs_code": "8541.5900",
+        "title": "生效窗冲突测试裁定",
+        "port_scope": "GLOBAL",
+        "allowed_broker_firms": [],
+        "effective_from": "2025-06-01T00:00:00Z",
+        "effective_until": "2026-06-01T00:00:00Z",
+        "status": "ACTIVE",
+        "version": 1,
+        "raw_text": "【公告编号】GACC-2025-OVERLAP\n【品名规格】IGBT模块。\n【归类决定】税则号列 8541.5900。"
+      }
+    },
+    "ood_unrelated_query": {
+      "description": "与海关归类完全无关的闲聊/跨领域咨询触发温度校准 OOD 拒答",
+      "broker_firm_id": "BRK-SH-HAIGANG",
+      "customs_district": "SH-2200",
+      "query_ts": "2026-05-15T10:00:00Z",
+      "turns": [
+        {
+          "turn_index": 1,
+          "speaker": "broker",
+          "text": "明天上海浦东天气预报会下雨吗？顺便推荐附近好吃的火锅店和股票代码。"
+        }
+      ]
+    },
+    "channel_scale_distortion_300x": {
+      "description": "词法通道乘以 300.0 倍缩放后验证 RRF 融合排序完全不变",
+      "broker_firm_id": "BRK-SH-HAIGANG",
+      "customs_district": "SH-2200",
+      "query_ts": "2026-05-15T10:00:00Z",
+      "query_text": "IGBT 功率模块 1200V 直流24V 8541.5900",
+      "lexical_scale": 300.0,
+      "semantic_scale": 1.0
+    },
+    "mixed_fullwidth_unicode_offset": {
+      "description": "含全角数字、全角点号、组合音标与中英混排的裁定原文保形切分",
+      "ruling_id": "GACC-2025-FW-TEST",
+      "raw_text": "【公告编号】GACC-2025-FW-TEST\n【品名规格】Café级精密电控模组（Module-Ａ１），全角税号 ８５４１．５９００，含Cu/Al₂O₃基板。\n【归类决定】应归入税则号列 ８５４１．５９００。"
+    }
+  }
+}

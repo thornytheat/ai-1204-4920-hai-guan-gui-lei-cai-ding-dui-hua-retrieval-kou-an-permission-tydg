@@ -1,0 +1,54 @@
+{
+  "grants": [
+    {
+      "grant_id": "ACL-SH-001",
+      "broker_firm_id": "BRK-SH-HAIGANG",
+      "customs_district": "SH-2200",
+      "allowed_scopes": ["GLOBAL", "SH-2200"],
+      "valid_from": "2025-01-01T00:00:00Z",
+      "valid_until": "2027-01-01T00:00:00Z",
+      "role": "SENIOR_DECLARANT",
+      "revoked": false
+    },
+    {
+      "grant_id": "ACL-SH-002",
+      "broker_firm_id": "BRK-SH-WAIGAOQIAO",
+      "customs_district": "SH-2200",
+      "allowed_scopes": ["GLOBAL", "SH-2200"],
+      "valid_from": "2025-03-01T00:00:00Z",
+      "valid_until": "2026-06-01T00:00:00Z",
+      "role": "BONDED_SPECIALIST",
+      "revoked": false
+    },
+    {
+      "grant_id": "ACL-SZ-001",
+      "broker_firm_id": "BRK-SZ-YANTIAN",
+      "customs_district": "SZ-5300",
+      "allowed_scopes": ["GLOBAL", "SZ-5300"],
+      "valid_from": "2025-04-01T00:00:00Z",
+      "valid_until": "2027-04-01T00:00:00Z",
+      "role": "SENIOR_DECLARANT",
+      "revoked": false
+    },
+    {
+      "grant_id": "ACL-NB-001",
+      "broker_firm_id": "BRK-NB-BEILUN",
+      "customs_district": "NB-3100",
+      "allowed_scopes": ["GLOBAL", "NB-3100"],
+      "valid_from": "2025-06-01T00:00:00Z",
+      "valid_until": "2026-12-31T00:00:00Z",
+      "role": "PORT_BROKER",
+      "revoked": false
+    },
+    {
+      "grant_id": "ACL-TJ-EXPIRED",
+      "broker_firm_id": "BRK-TJ-XINGANG",
+      "customs_district": "TJ-0200",
+      "allowed_scopes": ["GLOBAL", "TJ-0200"],
+      "valid_from": "2024-01-01T00:00:00Z",
+      "valid_until": "2026-01-01T00:00:00Z",
+      "role": "TEMP_DECLARANT",
+      "revoked": false
+    }
+  ]
+}

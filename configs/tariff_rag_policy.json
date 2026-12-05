@@ -1,0 +1,47 @@
+{
+  "engine_name": "tariff_rag_engine",
+  "schema_version": "1.0.0",
+  "parser": {
+    "max_section_chars": 480,
+    "preserve_fullwidth_offset_map": true,
+    "hs_code_digits": [8, 10]
+  },
+  "dialogue": {
+    "max_history_turns": 12,
+    "inheritable_slots": [
+      "commodity_name",
+      "hs_hint",
+      "material",
+      "electrical_spec",
+      "usage_purpose",
+      "trade_mode",
+      "origin_country",
+      "port_district"
+    ]
+  },
+  "acl": {
+    "allow_global_scope": true,
+    "interval_convention": "half_open_left_closed_right_open",
+    "default_deny": true
+  },
+  "retrieval": {
+    "rrf_k": 60,
+    "lexical_weight": 0.55,
+    "semantic_weight": 0.45,
+    "bm25_k1": 1.4,
+    "bm25_b": 0.72,
+    "vector_dim": 64,
+    "top_k": 5,
+    "cache_max_entries": 256
+  },
+  "grounding": {
+    "temperature": 1.35,
+    "ood_abstention_threshold": 0.48,
+    "min_evidence_overlap": 0.22,
+    "require_zero_abolished_citations": true
+  },
+  "ledger": {
+    "signature_algo": "sha256",
+    "atomic_export": true
+  }
+}

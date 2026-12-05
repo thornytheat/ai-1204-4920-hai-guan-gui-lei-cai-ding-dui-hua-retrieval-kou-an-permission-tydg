@@ -1,0 +1,24 @@
+{
+  "events": [
+    {
+      "event_id": "EVT-ABOLISH-001",
+      "action": "abolish_and_supersede",
+      "target_ruling_id": "SH2200-2025-0318",
+      "expected_version": 1,
+      "abolished_at": "2026-06-01T00:00:00Z",
+      "successor_ruling": {
+        "ruling_id": "SH2200-2026-0601",
+        "ruling_family_key": "FAM-SH-SERVO-CTRL",
+        "hs_code": "8504.4091",
+        "title": "上海关区新能源产线伺服驱动控制柜预裁定(2026修订版)",
+        "port_scope": "SH-2200",
+        "allowed_broker_firms": ["BRK-SH-HAIGANG", "BRK-SH-WAIGAOQIAO"],
+        "effective_from": "2026-06-01T00:00:00Z",
+        "effective_until": "2029-06-01T00:00:00Z",
+        "status": "ACTIVE",
+        "version": 1,
+        "raw_text": "【公告编号】SH2200-2026-0601\n【品名规格】新能源锂电涂布产线专用伺服驱动器，输入三相380V、控制回路直流24V，不锈钢防尘壳体，含PWM逆变与CANopen总线接口。\n【归类决定】自2026年6月1日起归入细化税则号列 8504.4091（工业自动化伺服变流器），废止 SH2200-2025-0318。\n【依据条款】依据2026年税则子目增列公告，仅限上海关区 SH-2200 授权主体使用。"
+      }
+    }
+  ]
+}
