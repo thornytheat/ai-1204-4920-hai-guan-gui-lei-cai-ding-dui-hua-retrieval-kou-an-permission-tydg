@@ -13,21 +13,36 @@ from urllib.parse import parse_qs, urlparse
 
 from tariff_rag_engine.abolish_chain_resolver.contracts import (
     EffectiveWindowOverlapError,
+    RulingIdentifierConflictError,
     RulingNotFoundError,
+    RulingRestoreWindowUnrecoverableError,
+    RulingStateTransitionError,
     StaleRulingVersionError,
     SupersessionCycleError,
+    SupersessionTargetNotFoundError,
 )
 from tariff_rag_engine.customs_rag_ledger.service import CustomsRagLedgerService
-from tariff_rag_engine.port_scope_acl_gate.contracts import InvalidGrantWindowError
+from tariff_rag_engine.core.ruling_wal_db import utc_now_iso
+from tariff_rag_engine.port_scope_acl_gate.contracts import (
+    GrantNotFoundError,
+    InvalidGrantWindowError,
+    RevokedGrantReRegistrationError,
+    StaleAclRevisionError,
+)
 
 ROUTE_TABLE: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "服务健康探针与 SQLite WAL 状态"},
     {"method": "GET", "path": "/routes", "summary": "列出全部 HTTP JSON 路由契约"},
     {"method": "GET", "path": "/api/rulings", "summary": "列出已登记预裁定与废止链指纹"},
-    {"method": "POST", "path": "/api/rulings", "summary": "注册新预裁定（含生效窗重叠与环检测）"},
+    {"method": "POST", "path": "/api/rulings", "summary": "注册新预裁定（同编号覆盖拒收，返回受理回执）"},
+    {"method": "GET", "path": "/api/rulings/history", "summary": "查询预裁定版本与废止/恢复事件历史"},
     {"method": "POST", "path": "/api/rulings/abolish", "summary": "按乐观锁版本废止旧裁定并写入替代裁定"},
+    {"method": "POST", "path": "/api/rulings/restore", "summary": "恢复误废裁定（保留废止记录与历史版本）"},
     {"method": "GET", "path": "/api/acl/grants", "summary": "列出全部口岸关区与报关行 ACL 授权"},
-    {"method": "POST", "path": "/api/acl/grants", "summary": "注册或更新半开有效期口岸授权"},
+    {"method": "POST", "path": "/api/acl/grants", "summary": "注册或更新半开有效期口岸授权（撤回编号需显式复权）"},
+    {"method": "POST", "path": "/api/acl/revoke", "summary": "按修订号撤回口岸授权"},
+    {"method": "POST", "path": "/api/acl/restore", "summary": "显式恢复已撤回授权（保留撤回历史）"},
+    {"method": "GET", "path": "/api/acl/history", "summary": "查询口岸授权修订与撤回/复权历史"},
     {"method": "POST", "path": "/api/consult", "summary": "报关员多轮归类咨询并落盘签名答复单"},
     {"method": "GET", "path": "/api/ledger", "summary": "查询已落盘归类答复台账记录"},
     {"method": "POST", "path": "/api/ledger/export", "summary": "原子导出归类答复台账 JSON"},
@@ -93,34 +108,85 @@ class TariffApiRouter:
             )
 
         if verb == "POST" and path == "/api/rulings":
+            probe_ts = body.get("probe_query_ts")
             try:
-                created = self.service.chain.register_ruling(body)
+                result = self.service.chain.register_ruling_with_receipt(
+                    body, probe_query_ts=str(probe_ts) if probe_ts else None
+                )
                 return (
                     HTTPStatus.CREATED,
                     {
-                        "ruling": created.to_dict(),
+                        "ruling": result.record.to_dict() if result.record else None,
+                        "receipt": result.receipt.to_dict(),
                         "chain_version_digest": self.service.chain.current_chain_version_digest(),
                     },
                 )
             except (SupersessionCycleError, EffectiveWindowOverlapError) as exc:
                 return (HTTPStatus.CONFLICT, {"error": type(exc).__name__, "detail": str(exc)})
+            except RulingIdentifierConflictError as exc:
+                return (
+                    HTTPStatus.CONFLICT,
+                    {
+                        "error": type(exc).__name__,
+                        "detail": str(exc),
+                        "receipt": self.service.chain.build_rejection_receipt(
+                            "REGISTER_RULING",
+                            str(body.get("ruling_id", "")),
+                            checked_at=str(probe_ts) if probe_ts else utc_now_iso(),
+                            rejection_code="IDENTIFIER_ALREADY_EXISTS",
+                            detail=str(exc),
+                        ).to_dict(),
+                    },
+                )
+            except SupersessionTargetNotFoundError as exc:
+                return (
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    {
+                        "error": type(exc).__name__,
+                        "detail": str(exc),
+                        "receipt": self.service.chain.build_rejection_receipt(
+                            "REGISTER_RULING",
+                            str(body.get("ruling_id", "")),
+                            checked_at=str(probe_ts) if probe_ts else utc_now_iso(),
+                            rejection_code="SUPERSESSION_TARGET_NOT_FOUND",
+                            detail=str(exc),
+                        ).to_dict(),
+                    },
+                )
             except (KeyError, ValueError) as exc:
                 return (HTTPStatus.BAD_REQUEST, {"error": type(exc).__name__, "detail": str(exc)})
 
+        if verb == "GET" and path == "/api/rulings/history":
+            ruling_id = query_params.get("ruling_id", [""])[0]
+            if not ruling_id:
+                return (HTTPStatus.BAD_REQUEST, {"error": "MissingParameter", "detail": "ruling_id"})
+            return (
+                HTTPStatus.OK,
+                {
+                    "ruling_id": ruling_id,
+                    "events": self.service.chain.list_ruling_history(ruling_id),
+                },
+            )
+
         if verb == "POST" and path == "/api/rulings/abolish":
+            probe_ts = body.get("probe_query_ts") or body.get("abolished_at")
             try:
-                abolished, successor, new_digest = self.service.chain.abolish_ruling(
+                result = self.service.chain.abolish_ruling_with_receipt(
                     ruling_id=str(body["ruling_id"]),
                     expected_version=int(body["expected_version"]),
                     abolished_at=str(body["abolished_at"]),
                     successor_ruling=body.get("successor_ruling"),
+                    probe_query_ts=str(probe_ts) if probe_ts else None,
                 )
                 return (
                     HTTPStatus.OK,
                     {
-                        "abolished_ruling": abolished.to_dict(),
-                        "successor_ruling": successor.to_dict() if successor else None,
-                        "chain_version_digest": new_digest,
+                        "abolished_ruling": result.record.to_dict() if result.record else None,
+                        "successor_ruling": result.created_successor.to_dict()
+                        if result.created_successor
+                        else None,
+                        "receipt": result.receipt.to_dict(),
+                        "chain_version_digest": result.receipt.chain_version_digest,
                     },
                 )
             except RulingNotFoundError as exc:
@@ -129,8 +195,40 @@ class TariffApiRouter:
                 SupersessionCycleError,
                 EffectiveWindowOverlapError,
                 StaleRulingVersionError,
+                RulingStateTransitionError,
+                RulingIdentifierConflictError,
             ) as exc:
                 return (HTTPStatus.CONFLICT, {"error": type(exc).__name__, "detail": str(exc)})
+            except SupersessionTargetNotFoundError as exc:
+                return (HTTPStatus.UNPROCESSABLE_ENTITY, {"error": type(exc).__name__, "detail": str(exc)})
+            except (KeyError, ValueError) as exc:
+                return (HTTPStatus.BAD_REQUEST, {"error": type(exc).__name__, "detail": str(exc)})
+
+        if verb == "POST" and path == "/api/rulings/restore":
+            try:
+                result = self.service.chain.restore_ruling_with_receipt(
+                    ruling_id=str(body["ruling_id"]),
+                    expected_version=int(body["expected_version"]),
+                    probe_query_ts=str(body["probe_query_ts"]) if body.get("probe_query_ts") else None,
+                )
+                return (
+                    HTTPStatus.OK,
+                    {
+                        "restored_ruling": result.record.to_dict() if result.record else None,
+                        "receipt": result.receipt.to_dict(),
+                        "chain_version_digest": result.receipt.chain_version_digest,
+                    },
+                )
+            except RulingNotFoundError as exc:
+                return (HTTPStatus.NOT_FOUND, {"error": type(exc).__name__, "detail": str(exc)})
+            except (
+                StaleRulingVersionError,
+                RulingStateTransitionError,
+                EffectiveWindowOverlapError,
+            ) as exc:
+                return (HTTPStatus.CONFLICT, {"error": type(exc).__name__, "detail": str(exc)})
+            except RulingRestoreWindowUnrecoverableError as exc:
+                return (HTTPStatus.UNPROCESSABLE_ENTITY, {"error": type(exc).__name__, "detail": str(exc)})
             except (KeyError, ValueError) as exc:
                 return (HTTPStatus.BAD_REQUEST, {"error": type(exc).__name__, "detail": str(exc)})
 
@@ -146,17 +244,109 @@ class TariffApiRouter:
             )
 
         if verb == "POST" and path == "/api/acl/grants":
+            probe_ts = body.get("probe_query_ts")
             try:
-                grant = self.service.acl.register_grant(body)
+                result = self.service.acl.register_grant_with_receipt(
+                    body,
+                    expected_revision=int(body["expected_revision"])
+                    if body.get("expected_revision") is not None
+                    else None,
+                    probe_query_ts=str(probe_ts) if probe_ts else None,
+                )
                 return (
                     HTTPStatus.CREATED,
                     {
-                        "grant": grant.to_dict(),
+                        "grant": result.grant.to_dict() if result.grant else None,
+                        "receipt": result.receipt.to_dict(),
                         "acl_epoch_digest": self.service.acl.current_acl_epoch_digest(),
                     },
                 )
+            except RevokedGrantReRegistrationError as exc:
+                return (
+                    HTTPStatus.CONFLICT,
+                    {
+                        "error": type(exc).__name__,
+                        "detail": str(exc),
+                        "receipt": self.service.acl.build_rejection_receipt(
+                            "REGISTER_GRANT",
+                            str(body.get("grant_id", "")),
+                            checked_at=str(probe_ts) if probe_ts else utc_now_iso(),
+                            rejection_code="GRANT_REVOKED_REQUIRES_EXPLICIT_RESTORE",
+                            detail=str(exc),
+                        ).to_dict(),
+                    },
+                )
+            except StaleAclRevisionError as exc:
+                return (HTTPStatus.CONFLICT, {"error": type(exc).__name__, "detail": str(exc)})
             except (InvalidGrantWindowError, KeyError, ValueError) as exc:
                 return (HTTPStatus.BAD_REQUEST, {"error": type(exc).__name__, "detail": str(exc)})
+
+        if verb == "POST" and path == "/api/acl/revoke":
+            grant_id = str(body["grant_id"])
+            expected_revision = (
+                int(body["expected_revision"]) if body.get("expected_revision") is not None else None
+            )
+            probe_ts = body.get("probe_query_ts")
+            try:
+                result = self.service.acl.revoke_grant_with_receipt(
+                    grant_id,
+                    expected_revision=expected_revision,
+                    probe_query_ts=str(probe_ts) if probe_ts else None,
+                )
+            except StaleAclRevisionError as exc:
+                return (HTTPStatus.CONFLICT, {"error": type(exc).__name__, "detail": str(exc)})
+            except (KeyError, ValueError) as exc:
+                return (HTTPStatus.BAD_REQUEST, {"error": type(exc).__name__, "detail": str(exc)})
+            if result is None:
+                return (HTTPStatus.NOT_FOUND, {"error": "GrantNotFoundOrAlreadyRevoked", "grant_id": grant_id})
+            return (
+                HTTPStatus.OK,
+                {
+                    "grant_id": grant_id,
+                    "revoked": True,
+                    "receipt": result.receipt.to_dict(),
+                    "acl_epoch_digest": result.receipt.acl_epoch_digest,
+                },
+            )
+
+        if verb == "POST" and path == "/api/acl/restore":
+            grant_id = str(body["grant_id"])
+            expected_revision = (
+                int(body["expected_revision"]) if body.get("expected_revision") is not None else None
+            )
+            probe_ts = body.get("probe_query_ts")
+            try:
+                result = self.service.acl.restore_grant_with_receipt(
+                    grant_id,
+                    expected_revision=expected_revision,
+                    probe_query_ts=str(probe_ts) if probe_ts else None,
+                )
+                return (
+                    HTTPStatus.OK,
+                    {
+                        "grant": result.grant.to_dict() if result.grant else None,
+                        "receipt": result.receipt.to_dict(),
+                        "acl_epoch_digest": result.receipt.acl_epoch_digest,
+                    },
+                )
+            except GrantNotFoundError as exc:
+                return (HTTPStatus.NOT_FOUND, {"error": type(exc).__name__, "detail": str(exc)})
+            except StaleAclRevisionError as exc:
+                return (HTTPStatus.CONFLICT, {"error": type(exc).__name__, "detail": str(exc)})
+            except (KeyError, ValueError) as exc:
+                return (HTTPStatus.BAD_REQUEST, {"error": type(exc).__name__, "detail": str(exc)})
+
+        if verb == "GET" and path == "/api/acl/history":
+            grant_id = query_params.get("grant_id", [""])[0]
+            if not grant_id:
+                return (HTTPStatus.BAD_REQUEST, {"error": "MissingParameter", "detail": "grant_id"})
+            return (
+                HTTPStatus.OK,
+                {
+                    "grant_id": grant_id,
+                    "events": self.service.acl.list_grant_history(grant_id),
+                },
+            )
 
         if verb == "POST" and path == "/api/consult":
             try:

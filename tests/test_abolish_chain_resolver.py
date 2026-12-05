@@ -24,6 +24,21 @@ class TestAbolishChainResolver(unittest.TestCase):
         self.chain = AbolishChainResolverService(self.db)
         self.chain.register_ruling(
             CustomsRulingRecord(
+                ruling_id="R-2025",
+                ruling_family_key="FAM-A",
+                hs_code="8541.5900",
+                title="现行IGBT模块裁定",
+                port_scope="GLOBAL",
+                allowed_broker_firms=(),
+                effective_from="2025-01-01T00:00:00Z",
+                effective_until=None,
+                status=RulingLifecycleStatus.ACTIVE,
+                version=1,
+                raw_text="【归类决定】税则号列 8541.5900。",
+            )
+        )
+        self.chain.register_ruling(
+            CustomsRulingRecord(
                 ruling_id="R-2023",
                 ruling_family_key="FAM-A",
                 hs_code="8541.2900",
@@ -37,21 +52,6 @@ class TestAbolishChainResolver(unittest.TestCase):
                 superseded_by="R-2025",
                 version=2,
                 raw_text="【归类决定】税则号列 8541.2900。",
-            )
-        )
-        self.chain.register_ruling(
-            CustomsRulingRecord(
-                ruling_id="R-2025",
-                ruling_family_key="FAM-A",
-                hs_code="8541.5900",
-                title="现行IGBT模块裁定",
-                port_scope="GLOBAL",
-                allowed_broker_firms=(),
-                effective_from="2025-01-01T00:00:00Z",
-                effective_until=None,
-                status=RulingLifecycleStatus.ACTIVE,
-                version=1,
-                raw_text="【归类决定】税则号列 8541.5900。",
             )
         )
 

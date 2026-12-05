@@ -4,9 +4,13 @@ from tariff_rag_engine.port_scope_acl_gate.contracts import (
     AclDecision,
     AclPruningSummary,
     BrokerPrincipal,
+    GrantNotFoundError,
+    GrantSubmissionResult,
     InvalidGrantWindowError,
     PortAclGrant,
+    RevokedGrantReRegistrationError,
     RulingScopeDescriptor,
+    StaleAclRevisionError,
 )
 from tariff_rag_engine.port_scope_acl_gate.service import PortScopeAclGateService
 
@@ -14,8 +18,12 @@ __all__ = [
     "AclDecision",
     "AclPruningSummary",
     "BrokerPrincipal",
+    "GrantNotFoundError",
+    "GrantSubmissionResult",
     "InvalidGrantWindowError",
     "PortAclGrant",
     "PortScopeAclGateService",
+    "RevokedGrantReRegistrationError",
     "RulingScopeDescriptor",
+    "StaleAclRevisionError",
 ]

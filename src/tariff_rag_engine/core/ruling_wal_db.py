@@ -57,6 +57,36 @@ CREATE TABLE IF NOT EXISTS ruling_supersession_edges (
     PRIMARY KEY (from_ruling_id, to_ruling_id)
 );
 
+-- 预裁定全量版本与生命周期事件流水：废止/恢复/修订一律追加，绝不原地覆盖。
+CREATE TABLE IF NOT EXISTS ruling_version_history (
+    history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ruling_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    effective_at TEXT,
+    successor_ruling_id TEXT,
+    prior_snapshot_json TEXT,
+    snapshot_json TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ruling_history
+    ON ruling_version_history (ruling_id, history_id);
+
+-- 口岸授权全量版本流水：新登记、改版、撤回、复权均追加历史，旧版本永不删除。
+CREATE TABLE IF NOT EXISTS port_acl_grant_history (
+    history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    grant_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    prior_snapshot_json TEXT,
+    snapshot_json TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_acl_history
+    ON port_acl_grant_history (grant_id, history_id);
+
 CREATE TABLE IF NOT EXISTS tariff_reply_ledger (
     reply_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,

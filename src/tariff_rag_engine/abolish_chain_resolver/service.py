@@ -1,4 +1,4 @@
-"""M5 预裁定生效/废止替代链与版本指纹失效服务门面。"""
+"""M5 预裁定生效/废止替代链、版本指纹失效与受理回执服务门面。"""
 
 from __future__ import annotations
 
@@ -8,37 +8,105 @@ from tariff_rag_engine.abolish_chain_resolver.contracts import (
     ChainResolutionSnapshot,
     CustomsRulingRecord,
     RulingLifecycleStatus,
+    RulingSubmissionResult,
 )
 from tariff_rag_engine.abolish_chain_resolver.supersession_dag_engine import (
     SupersessionWalRepository,
     ruling_is_effective_at_timestamp,
 )
-from tariff_rag_engine.core.ruling_wal_db import RulingWalDatabase
+from tariff_rag_engine.core.receipts import SubmissionReceipt, new_receipt_id
+from tariff_rag_engine.core.ruling_wal_db import RulingWalDatabase, utc_now_iso
 
 
 class AbolishChainResolverService:
-    """管理预裁定生效窗、废止替代 DAG、乐观锁更新与缓存失效指纹。"""
+    """管理预裁定生效窗、废止替代 DAG、乐观锁更新、恢复与缓存失效指纹。"""
 
     def __init__(self, db: RulingWalDatabase) -> None:
         self._repo = SupersessionWalRepository(db)
 
+    # ------------------------------------------------------------------ 登记
     def register_ruling(self, raw_ruling: CustomsRulingRecord | dict[str, Any]) -> CustomsRulingRecord:
-        """注册单份预裁定（拦截重叠生效窗与成环替代边）。"""
+        """注册单份预裁定并返回最终记录（兼容旧签名；不产生回执）。"""
+        return self.register_ruling_with_receipt(raw_ruling).record  # type: ignore[return-value]
+
+    def register_ruling_with_receipt(
+        self,
+        raw_ruling: CustomsRulingRecord | dict[str, Any],
+        *,
+        probe_query_ts: str | None = None,
+    ) -> RulingSubmissionResult:
+        """登记预裁定并返回受理回执（最终版本、检索可达性、历史留存情况）。"""
         record = self._coerce_ruling(raw_ruling)
-        return self._repo.insert_ruling(record)
+        stored, outcome, ignored = self._repo.insert_ruling(record)
+        receipt = self._build_receipt(
+            operation="REGISTER_RULING",
+            record=stored,
+            outcome=outcome,
+            checked_at=probe_query_ts or utc_now_iso(),
+            lifecycle_ignored_fields=ignored,
+            accepted=True,
+        )
+        return RulingSubmissionResult(record=stored, created_successor=None, receipt=receipt)
 
     def bulk_register_rulings(
         self,
         rulings: Sequence[CustomsRulingRecord | dict[str, Any]],
     ) -> list[CustomsRulingRecord]:
-        """批量注册预裁定集合。"""
-        return [self.register_ruling(item) for item in rulings]
+        """批量注册预裁定集合。
+
+        历史数据导入时按 ``superseded_by`` 依赖反向排序，确保替代目标先落库，
+        从而不因"替代关系指向尚不存在的裁定"被拒收；每条仍逐笔校验。
+        """
+        coerced = [self._coerce_ruling(item) for item in rulings]
+        ordered: list[CustomsRulingRecord] = []
+        pending = list(coerced)
+        seen: set[str] = set()
+        # 迭代剥离：目标已就绪（在已处理集合或最终顺序中）者先入列
+        while pending:
+            progressed = False
+            for record in sorted(pending, key=lambda r: r.ruling_id):
+                target = record.superseded_by
+                if target is None or target in seen or not any(
+                    r.ruling_id == target for r in coerced
+                ):
+                    ordered.append(record)
+                    seen.add(record.ruling_id)
+                    pending.remove(record)
+                    progressed = True
+                    break
+            if not progressed:
+                # 存在环或互相依赖，交由逐笔登记抛出成环/悬空错误
+                for record in pending:
+                    ordered.append(record)
+                break
+        results: list[CustomsRulingRecord] = []
+        for record in ordered:
+            results.append(self.register_ruling(record))
+        return results
 
     def link_supersession(self, from_ruling_id: str, to_ruling_id: str) -> str:
-        """追加替代边并验证无环，返回变更后的最新链指纹。"""
+        """追加替代边并验证无环/目标存在，返回变更后的最新链指纹。"""
         self._repo.add_supersession_edge(from_ruling_id, to_ruling_id)
         return self._repo.compute_chain_version_digest()
 
+    def link_supersession_with_receipt(
+        self,
+        from_ruling_id: str,
+        to_ruling_id: str,
+        *,
+        probe_query_ts: str | None = None,
+    ) -> RulingSubmissionResult:
+        updated = self._repo.add_supersession_edge(from_ruling_id, to_ruling_id)
+        receipt = self._build_receipt(
+            operation="LINK_SUPERSESSION",
+            record=updated,
+            outcome="SUPERSEDED_LINK",
+            checked_at=probe_query_ts or utc_now_iso(),
+            accepted=True,
+        )
+        return RulingSubmissionResult(record=updated, created_successor=None, receipt=receipt)
+
+    # ------------------------------------------------------------------ 修订
     def update_ruling_with_optimistic_lock(
         self,
         ruling_id: str,
@@ -49,7 +117,7 @@ class AbolishChainResolverService:
         raw_text: str | None = None,
         effective_until: str | None = None,
     ) -> CustomsRulingRecord:
-        """带乐观锁版本号检查的预裁定修订。"""
+        """带乐观锁版本号检查的预裁定修订（兼容旧签名）。"""
         return self._repo.optimistic_update_ruling(
             ruling_id=ruling_id,
             expected_version=expected_version,
@@ -59,6 +127,7 @@ class AbolishChainResolverService:
             effective_until=effective_until,
         )
 
+    # ------------------------------------------------------------------ 废止
     def abolish_ruling(
         self,
         ruling_id: str,
@@ -66,7 +135,26 @@ class AbolishChainResolverService:
         abolished_at: str,
         successor_ruling: CustomsRulingRecord | dict[str, Any] | None = None,
     ) -> tuple[CustomsRulingRecord, CustomsRulingRecord | None, str]:
-        """原子废止旧裁定并可选写入替代裁定，返回新链版本指纹。"""
+        """原子废止旧裁定并可选写入替代裁定，返回新链版本指纹（兼容旧签名）。"""
+        result = self.abolish_ruling_with_receipt(
+            ruling_id,
+            expected_version,
+            abolished_at,
+            successor_ruling,
+            probe_query_ts=abolished_at,
+        )
+        return result.record, result.created_successor, self._repo.compute_chain_version_digest()  # type: ignore[return-value]
+
+    def abolish_ruling_with_receipt(
+        self,
+        ruling_id: str,
+        expected_version: int,
+        abolished_at: str,
+        successor_ruling: CustomsRulingRecord | dict[str, Any] | None = None,
+        *,
+        probe_query_ts: str | None = None,
+    ) -> RulingSubmissionResult:
+        """原子废止并返回受理回执，回执以废止生效时点为探针确认检索可达性。"""
         successor_obj = self._coerce_ruling(successor_ruling) if successor_ruling is not None else None
         abolished, created = self._repo.abolish_ruling_atomic(
             ruling_id=ruling_id,
@@ -74,13 +162,71 @@ class AbolishChainResolverService:
             abolished_at=abolished_at,
             successor=successor_obj,
         )
-        return abolished, created, self._repo.compute_chain_version_digest()
+        receipt = self._build_receipt(
+            operation="ABOLISH_RULING",
+            record=abolished,
+            outcome="ABOLISHED",
+            checked_at=probe_query_ts or abolished_at,
+            accepted=True,
+            created_successor=created,
+        )
+        return RulingSubmissionResult(record=abolished, created_successor=created, receipt=receipt)
 
+    # ------------------------------------------------------------------ 恢复
+    def restore_ruling_with_receipt(
+        self,
+        ruling_id: str,
+        expected_version: int,
+        *,
+        probe_query_ts: str | None = None,
+    ) -> RulingSubmissionResult:
+        """恢复误废裁定，废止历史保留，回执说明恢复后检索可达性。"""
+        restored = self._repo.restore_ruling_atomic(ruling_id, expected_version)
+        receipt = self._build_receipt(
+            operation="RESTORE_RULING",
+            record=restored,
+            outcome="RESTORED",
+            checked_at=probe_query_ts or utc_now_iso(),
+            accepted=True,
+        )
+        return RulingSubmissionResult(record=restored, created_successor=None, receipt=receipt)
+
+    def build_rejection_receipt(
+        self,
+        operation: str,
+        target_id: str,
+        *,
+        checked_at: str,
+        rejection_code: str,
+        detail: str,
+    ) -> SubmissionReceipt:
+        """为被拒收的提交构造回执（受理结果 False，附带拒收码）。"""
+        return SubmissionReceipt(
+            receipt_id=new_receipt_id(),
+            operation=operation,
+            target_id=target_id,
+            accepted=False,
+            outcome="REJECTED",
+            final_version=None,
+            checked_at=checked_at,
+            retrievable=False,
+            retrieval_verdict="SUBMISSION_REJECTED",
+            chain_version_digest=self._repo.compute_chain_version_digest(),
+            history_preserved=True,
+            rejection_code=rejection_code,
+            detail=detail,
+        )
+
+    # ------------------------------------------------------------------ 查询
     def get_ruling(self, ruling_id: str) -> CustomsRulingRecord | None:
         return self._repo.get_ruling(ruling_id)
 
     def list_all_rulings(self) -> list[CustomsRulingRecord]:
         return self._repo.list_all_rulings()
+
+    def list_ruling_history(self, ruling_id: str) -> list[dict[str, Any]]:
+        """返回该编号的全部版本与生命周期事件（只追加、不可覆盖）。"""
+        return self._repo.list_history(ruling_id)
 
     def current_chain_version_digest(self) -> str:
         return self._repo.compute_chain_version_digest()
@@ -124,6 +270,7 @@ class AbolishChainResolverService:
             successor_map=successor_map,
         )
 
+    # ------------------------------------------------------------------ 内部
     def _trace_active_successor(self, start_id: str, query_ts: str) -> str | None:
         by_id = {r.ruling_id: r for r in self._repo.list_all_rulings()}
         return self._trace_active_successor_in_map(start_id, by_id, query_ts)
@@ -146,6 +293,39 @@ class AbolishChainResolverService:
                 return nxt
             cursor = nxt
         return None
+
+    def _build_receipt(
+        self,
+        *,
+        operation: str,
+        record: CustomsRulingRecord,
+        outcome: str,
+        checked_at: str,
+        accepted: bool,
+        created_successor: CustomsRulingRecord | None = None,
+        lifecycle_ignored_fields: tuple[str, ...] = (),
+    ) -> SubmissionReceipt:
+        active, verdict, successor = self.is_ruling_active_at(record.ruling_id, checked_at)
+        return SubmissionReceipt(
+            receipt_id=new_receipt_id(),
+            operation=operation,
+            target_id=record.ruling_id,
+            accepted=accepted,
+            outcome=outcome,
+            final_version=record.version,
+            checked_at=checked_at,
+            retrievable=active,
+            retrieval_verdict=verdict,
+            active_successor_id=successor,
+            chain_version_digest=self._repo.compute_chain_version_digest(),
+            history_preserved=True,
+            lifecycle_ignored_fields=lifecycle_ignored_fields,
+            metadata={
+                "status": record.status.value,
+                "created_successor_id": created_successor.ruling_id if created_successor else None,
+                "history_event_count": len(self._repo.list_history(record.ruling_id)),
+            },
+        )
 
     @staticmethod
     def _coerce_ruling(raw: CustomsRulingRecord | dict[str, Any]) -> CustomsRulingRecord:
